@@ -22,7 +22,12 @@ import os
 
 # Add parent directory to sys.path so main can be imported
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from main import _compute_trek_risk, _normalize_owm_response
+from main import (
+    _compute_trek_risk,
+    _normalize_owm_response,
+    compute_general_trail_risk,
+    compute_personalized_trail_risk,
+)
 
 
 class TestTrekRiskScoring(unittest.TestCase):
@@ -311,6 +316,53 @@ class TestTrekRiskScoring(unittest.TestCase):
                     self.assertIn("label", f)
                     self.assertIn("severity", f)
                     self.assertIn(f["severity"], ["low", "medium", "high"])
+
+    def test_13_extreme_altitude_zero_experience(self):
+        """A user with 0 logged treks must see extreme risk and very low readiness for Kilimanjaro (5895m)."""
+        kilimanjaro = {
+            "name": "Mount Kilimanjaro",
+            "elevation_m": 5895,
+            "distance_km": 48.0,
+            "difficulty": "Hard",
+            "location": "Kilimanjaro, Northern Zone, Tanzania",
+        }
+        user = {"trail_score": 0}
+        gen = compute_general_trail_risk(kilimanjaro)
+        pers = compute_personalized_trail_risk(kilimanjaro, user, [])
+
+        self.assertEqual(gen["label"], "High Risk")
+        self.assertGreaterEqual(gen["score"], 85)
+        self.assertEqual(pers["color"], "red")
+        self.assertLessEqual(pers["readiness_percentage"], 15)
+        self.assertGreaterEqual(pers["personal_difficulty_score"], 90)
+
+    def test_14_extreme_altitude_low_elevation_user_gap(self):
+        """A user who only logged an Easy 850m hill must also have low readiness for 5895m Kilimanjaro."""
+        kilimanjaro = {
+            "name": "Mount Kilimanjaro",
+            "elevation_m": 5895,
+            "distance_km": 48.0,
+            "difficulty": "Hard",
+            "location": "Kilimanjaro, Northern Zone, Tanzania",
+        }
+        user = {"trail_score": 150}
+        history = [{"treks": {"elevation_m": 850, "distance_km": 5.0, "difficulty": "Easy"}}]
+        pers = compute_personalized_trail_risk(kilimanjaro, user, history)
+        self.assertEqual(pers["color"], "red")
+        self.assertLessEqual(pers["readiness_percentage"], 20)
+
+    def test_15_beginner_easy_starter_trail(self):
+        """A beginner with 0 treks logged should have high readiness for an Easy <=1100m starter trail."""
+        starter = {
+            "name": "Sinhagad",
+            "elevation_m": 950,
+            "distance_km": 6.0,
+            "difficulty": "Easy",
+            "location": "Pune, Maharashtra",
+        }
+        pers = compute_personalized_trail_risk(starter, {"trail_score": 0}, [])
+        self.assertEqual(pers["color"], "emerald")
+        self.assertGreaterEqual(pers["readiness_percentage"], 80)
 
 
 if __name__ == "__main__":

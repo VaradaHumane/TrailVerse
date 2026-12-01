@@ -120,7 +120,7 @@ export default function Navbar() {
             onClick={() => setMobileMenuOpen(false)}
             className="block text-sm text-emerald-400 font-medium hover:text-emerald-300 py-1"
           >
-            🔍 All-India Search
+            🔍 Global Search
           </Link>
           <Link
             href="/groups"

@@ -4,9 +4,9 @@ import TrekExplorer from "@/components/TrekExplorer"
 import Footer from "@/components/Footer"
 
 export const metadata: Metadata = {
-  title: "All-India Global Trek Search | TrailVerse",
+  title: "Global Trek Search | TrailVerse",
   description:
-    "Search any trek, mountain peak, or pass across the Himalayas, Western Ghats, and all of India with real-time hazard evaluation and live mountain weather.",
+    "Search any trek, mountain peak, pass, or trail worldwide with real-time hazard evaluation and live mountain weather.",
 }
 
 export default async function SearchPage({

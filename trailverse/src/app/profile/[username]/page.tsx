@@ -12,10 +12,17 @@ type Trek = {
   id: string
   date: string
   duration_mins: number
+  moving_mins?: number | null
+  elevation_m?: number | null
+  elevation_gain_m?: number | null
+  log_source?: string | null
+  is_private_trail?: boolean
+  points_earned?: number | null
   treks: {
     name: string
     difficulty: string
     distance_km: number
+    elevation_m?: number | null
     location: string
   }
 }
@@ -176,7 +183,7 @@ export default function ProfilePage() {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
               {[
                 { label: "Total Treks",      value: trekHistory.length },
-                { label: "Distance",         value: `${trekHistory.reduce((sum, t) => sum + (t.treks?.distance_km || 0), 0)} km` },
+                { label: "Distance",         value: `${Math.round(trekHistory.reduce((sum, t) => sum + (t.treks?.distance_km || 0), 0) * 10) / 10} km` },
                 { label: "Avg Duration",     value: trekHistory.length ? `${Math.round(trekHistory.reduce((sum, t) => sum + (t.duration_mins || 0), 0) / trekHistory.length)} min` : "—" },
                 { label: "Badges Earned",    value: badges.length },
               ].map((stat) => (
@@ -205,14 +212,28 @@ export default function ProfilePage() {
                     {trekHistory.map((t) => (
                       <div key={t.id} className="flex items-center justify-between py-3 border-b border-white/5 last:border-0">
                         <div>
-                          <p className="text-white text-sm font-medium">{t.treks?.name}</p>
+                          <div className="flex items-center gap-2">
+                            <p className="text-white text-sm font-medium">{t.treks?.name}</p>
+                            {t.log_source === "gpx" && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                                GPX
+                              </span>
+                            )}
+                            {t.is_private_trail && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-white/60 border border-white/15">
+                                Private
+                              </span>
+                            )}
+                          </div>
                           <p className="text-white/30 text-xs mt-0.5">
                             {new Date(t.date).toLocaleDateString("en-IN", { month: "short", year: "numeric" })}
                             {" · "}{t.treks?.distance_km} km
+                            {(t.elevation_gain_m ?? 0) > 0 && ` · +${t.elevation_gain_m}m gain`}
+                            {(t.elevation_m || t.treks?.elevation_m) ? ` · ${t.elevation_m || t.treks?.elevation_m}m alt` : ""}
                           </p>
                         </div>
                         <span className={`text-xs px-2 py-1 rounded-full border ${difficultyColor[t.treks?.difficulty] || "text-emerald-400 bg-emerald-400/10 border-emerald-400/20"}`}>
-                          {t.treks?.difficulty || "Moderate"}
+                          {t.treks?.difficulty || "Medium"}
                         </span>
                       </div>
                     ))}

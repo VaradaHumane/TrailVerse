@@ -7,11 +7,12 @@ import type { Trek } from "@/lib/api"
 
 type TrekSearchProps = {
   onSelect: (trek: Trek) => void
+  onQueryChange?: (query: string) => void
   placeholder?: string
   className?: string
 }
 
-export default function TrekSearch({ onSelect, placeholder = "Search for a trek...", className = "" }: TrekSearchProps) {
+export default function TrekSearch({ onSelect, onQueryChange, placeholder = "Search for a trek...", className = "" }: TrekSearchProps) {
   const [query, setQuery] = useState("")
   const [results, setResults] = useState<Trek[]>([])
   const [loading, setLoading] = useState(false)
@@ -124,6 +125,7 @@ export default function TrekSearch({ onSelect, placeholder = "Search for a trek.
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value
     setQuery(value)
+    if (onQueryChange) onQueryChange(value)
     setShowDropdown(true)
     setSelectedIndex(-1)
   }
@@ -177,9 +179,29 @@ export default function TrekSearch({ onSelect, placeholder = "Search for a trek.
           role="listbox"
         >
           {results.length === 0 && query.trim() ? (
-            <div className="px-4 py-3 text-white/40 text-sm">
-              No treks found. Try different keywords.
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const customTrek: Trek = {
+                  id: "",
+                  name: query.trim(),
+                  difficulty: "",
+                  distance_km: 0,
+                  location: "",
+                  elevation_m: null,
+                  lat: null,
+                  lon: null,
+                  state: null,
+                }
+                onSelect(customTrek)
+                setShowDropdown(false)
+                setSelectedIndex(-1)
+                inputRef.current?.blur()
+              }}
+              className="w-full text-left px-4 py-3 text-emerald-400 hover:bg-emerald-500/10 text-sm font-medium transition-colors"
+            >
+              + Log &quot;{query.trim()}&quot; as a private custom trail
+            </button>
           ) : (
             results.map((trek, index) => (
               <button

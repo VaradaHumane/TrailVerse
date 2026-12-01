@@ -1,14 +1,25 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from supabase import create_client, Client
 from dotenv import load_dotenv
 import asyncio
+import json
 import os
+import sqlite3
+import uuid
 import httpx
 import time
 import logging
 from hashlib import md5
+
+from gpx_parser import (
+    GPXValidationError,
+    classify_trek_difficulty_and_points,
+    haversine_meters,
+    parse_and_analyze_gpx,
+    sanitize_text,
+)
 
 # Load environment variables (supports running from repo root or trailverse-api)
 _dotenv_path = os.path.join(os.path.dirname(__file__), ".env")
@@ -147,6 +158,196 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+EXPENSES_DB_PATH = os.path.join(os.path.dirname(__file__), "expenses.db")
+
+
+def init_expenses_db():
+    conn = sqlite3.connect(EXPENSES_DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS group_expenses (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'other',
+        amount REAL NOT NULL,
+        paid_by TEXT NOT NULL,
+        split_members TEXT NOT NULL DEFAULT 'all',
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS group_upi (
+        group_id TEXT PRIMARY KEY,
+        upi_id TEXT NOT NULL,
+        upi_name TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS expense_settlements (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        from_user TEXT NOT NULL,
+        to_user TEXT NOT NULL,
+        amount REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'confirmed',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS private_trek_logs (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        trek_name TEXT NOT NULL,
+        location TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'Global',
+        date TEXT NOT NULL,
+        duration_mins INTEGER NOT NULL,
+        moving_mins INTEGER,
+        distance_km REAL NOT NULL DEFAULT 0,
+        elevation_m INTEGER NOT NULL DEFAULT 0,
+        elevation_gain_m INTEGER NOT NULL DEFAULT 0,
+        difficulty TEXT NOT NULL DEFAULT 'Medium',
+        review TEXT DEFAULT '',
+        lat REAL,
+        lon REAL,
+        log_source TEXT NOT NULL DEFAULT 'manual',
+        gpx_hash TEXT,
+        track_preview TEXT,
+        points_earned INTEGER NOT NULL DEFAULT 10,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS trek_log_telemetry (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        trek_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        elevation_m INTEGER,
+        elevation_gain_m INTEGER,
+        moving_mins INTEGER,
+        distance_km REAL,
+        log_source TEXT NOT NULL DEFAULT 'gpx',
+        gpx_hash TEXT,
+        track_preview TEXT,
+        points_earned INTEGER NOT NULL DEFAULT 10,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    conn.commit()
+    conn.close()
+
+
+init_expenses_db()
+
+
+def _has_duplicate_gpx_hash(user_id: str, gpx_hash: str) -> bool:
+    """Check whether a user already logged a trek with this exact GPX fingerprint."""
+    if not gpx_hash:
+        return False
+    conn = sqlite3.connect(EXPENSES_DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT 1 FROM private_trek_logs WHERE user_id = ? AND gpx_hash = ? LIMIT 1",
+        (str(user_id), gpx_hash),
+    )
+    in_private = c.fetchone() is not None
+    if in_private:
+        conn.close()
+        return True
+    c.execute(
+        "SELECT 1 FROM trek_log_telemetry WHERE user_id = ? AND gpx_hash = ? LIMIT 1",
+        (str(user_id), gpx_hash),
+    )
+    in_curated = c.fetchone() is not None
+    conn.close()
+    return in_curated
+
+
+def get_combined_user_trek_history(user_id: str) -> list[dict]:
+    """
+    Fetch user's curated Supabase trek logs merged with private GPX/manual logs.
+    Private logs remain strictly isolated to the user's profile & personal readiness.
+    """
+    curated_res = supabase.table("user_treks") \
+        .select("*, treks(name, difficulty, distance_km, elevation_m, location)") \
+        .eq("user_id", user_id) \
+        .execute()
+    combined = [dict(row) for row in (curated_res.data or [])]
+
+    conn = sqlite3.connect(EXPENSES_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+
+    # Attach GPX telemetry extras to curated rows when present
+    c.execute(
+        "SELECT * FROM trek_log_telemetry WHERE user_id = ? ORDER BY created_at DESC",
+        (str(user_id),),
+    )
+    telemetry_rows = [dict(r) for r in c.fetchall()]
+    telemetry_by_key: dict[tuple[str, str], dict] = {}
+    for tr in telemetry_rows:
+        telemetry_by_key.setdefault((str(tr["trek_id"]), str(tr["date"])), tr)
+
+    for row in combined:
+        t_extra = telemetry_by_key.get((str(row.get("trek_id")), str(row.get("date"))))
+        if t_extra:
+            row["elevation_gain_m"] = t_extra.get("elevation_gain_m")
+            row["moving_mins"] = t_extra.get("moving_mins")
+            row["log_source"] = t_extra.get("log_source")
+            row["points_earned"] = t_extra.get("points_earned")
+            if t_extra.get("track_preview"):
+                try:
+                    row["track_preview"] = json.loads(t_extra["track_preview"])
+                except Exception:
+                    pass
+        row.setdefault("is_private_trail", False)
+
+    # Append private profile-only trek logs using matching response shape
+    c.execute(
+        "SELECT * FROM private_trek_logs WHERE user_id = ? ORDER BY date DESC, created_at DESC",
+        (str(user_id),),
+    )
+    for pr in c.fetchall():
+        preview = None
+        if pr["track_preview"]:
+            try:
+                preview = json.loads(pr["track_preview"])
+            except Exception:
+                preview = None
+        combined.append({
+            "id": pr["id"],
+            "user_id": pr["user_id"],
+            "trek_id": None,
+            "date": pr["date"],
+            "duration_mins": pr["duration_mins"],
+            "moving_mins": pr["moving_mins"],
+            "review": pr["review"] or "",
+            "lat": pr["lat"],
+            "lon": pr["lon"],
+            "elevation_m": pr["elevation_m"],
+            "elevation_gain_m": pr["elevation_gain_m"],
+            "log_source": pr["log_source"],
+            "track_preview": preview,
+            "points_earned": pr["points_earned"],
+            "is_private_trail": True,
+            "treks": {
+                "name": pr["trek_name"],
+                "difficulty": pr["difficulty"],
+                "distance_km": pr["distance_km"],
+                "elevation_m": pr["elevation_m"],
+                "location": pr["location"] or pr["state"] or "Private Trail",
+            },
+        })
+
+    conn.close()
+    combined.sort(key=lambda r: str(r.get("date") or ""), reverse=True)
+    return combined
+
+
 @app.get("/")
 def root():
     return {"status": "TrailVerse API is running 🏔"}
@@ -164,10 +365,7 @@ def get_user(username: str):
 
     user = result.data[0]
 
-    treks_result = supabase.table("user_treks") \
-        .select("*, treks(name, difficulty, distance_km, location)") \
-        .eq("user_id", user["id"]) \
-        .execute()
+    treks_history = get_combined_user_trek_history(user["id"])
 
     badges_result = supabase.table("user_badges") \
         .select("*, badges(title, icon, description)") \
@@ -176,7 +374,7 @@ def get_user(username: str):
 
     return {
         "user": user,
-        "trek_history": treks_result.data or [],
+        "trek_history": treks_history,
         "badges": badges_result.data or [],
     }
 
@@ -239,9 +437,8 @@ def get_dashboard(username: str):
 
     user = user_result.data[0]
 
-    # Fetch user's trek history
-    history_res = supabase.table("user_treks").select("*, treks(name, difficulty, distance_km, elevation_m)").eq("user_id", user["id"]).execute()
-    user_history = history_res.data or []
+    # Fetch user's merged trek history (curated + private GPX/manual logs)
+    user_history = get_combined_user_trek_history(user["id"])
 
     # Fetch all treks for progression matching
     all_treks_res = supabase.table("treks").select("*").execute()
@@ -285,18 +482,29 @@ def get_dashboard(username: str):
     }
 
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import date
 from typing import Optional, List
 
+
 class LogTrekRequest(BaseModel):
     username: str
-    trek_name: str
+    trek_name: str = Field(..., min_length=1, max_length=160)
     date: date
-    duration_mins: int
+    duration_mins: int = Field(..., gt=0, le=100800)
     review: str = ""
-    lat: Optional[float] = None
-    lon: Optional[float] = None
+    lat: Optional[float] = Field(None, ge=-90.0, le=90.0)
+    lon: Optional[float] = Field(None, ge=-180.0, le=180.0)
+    distance_km: Optional[float] = Field(None, ge=0.0, le=2000.0)
+    elevation_m: Optional[int] = Field(None, ge=-500, le=9000)
+    elevation_gain_m: Optional[int] = Field(None, ge=0, le=50000)
+    moving_mins: Optional[int] = Field(None, gt=0, le=100800)
+    difficulty: Optional[str] = None
+    location: Optional[str] = None
+    state: Optional[str] = None
+    log_source: str = "manual"
+    gpx_hash: Optional[str] = None
+    track_preview: Optional[List[List[float]]] = None
 
 # ─── Trek List ───
 class TrekOut(BaseModel):
@@ -373,10 +581,145 @@ def update_trek_coordinates(trek_id: str, lat: float, lon: float):
         raise
 
 
+async def _reverse_geocode_summit(lat: float, lon: float) -> tuple[str, str, str]:
+    """Best-effort free Nominatim reverse geocode for unnamed global GPX tracks."""
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            resp = await client.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"lat": lat, "lon": lon, "format": "json", "addressdetails": 1, "zoom": 13},
+                headers={"User-Agent": get_wikimedia_user_agent()},
+            )
+        if resp.status_code != 200:
+            return ("", "", "Global")
+        data = resp.json()
+        addr = data.get("address") or {}
+        place_name = sanitize_text(
+            data.get("name")
+            or addr.get("peak")
+            or addr.get("natural")
+            or addr.get("village")
+            or addr.get("town")
+            or "",
+            120,
+        )
+        region = addr.get("state") or addr.get("region") or addr.get("county") or addr.get("country") or "Global"
+        if str(region).strip().lower() == "india":
+            region = "Global"
+        loc_parts = [p for p in [addr.get("village") or addr.get("town") or addr.get("county"), addr.get("state"), addr.get("country")] if p]
+        location = sanitize_text(", ".join(dict.fromkeys(loc_parts)) or data.get("display_name") or region, 160)
+        return (place_name, location, sanitize_text(region, 80) or "Global")
+    except Exception:
+        return ("", "", "Global")
+
+
+def _match_curated_trek(gpx_name: str, summit_coord: dict, start_coord: dict) -> dict | None:
+    """Match a parsed GPX track to a curated database trek by name or 3 km proximity."""
+    try:
+        treks_res = supabase.table("treks").select("id, name, difficulty, distance_km, elevation_m, lat, lon, location, state").execute()
+        curated = treks_res.data or []
+    except Exception:
+        return None
+
+    clean_name = (gpx_name or "").strip().lower()
+    if clean_name:
+        for t in curated:
+            t_name = str(t.get("name") or "").strip().lower()
+            if t_name and (t_name == clean_name or (len(t_name) >= 4 and t_name in clean_name)):
+                return t
+
+    best_match = None
+    best_dist = 3000.0  # 3 km radius
+    probe_coords = [summit_coord, start_coord]
+    for t in curated:
+        t_lat = t.get("lat")
+        t_lon = t.get("lon")
+        if not isinstance(t_lat, (int, float)) or not isinstance(t_lon, (int, float)):
+            continue
+        for pc in probe_coords:
+            d = haversine_meters(float(pc["lat"]), float(pc["lon"]), float(t_lat), float(t_lon))
+            if d <= best_dist:
+                best_dist = d
+                best_match = t
+    return best_match
+
+
+@app.post("/treks/gpx/analyze")
+async def analyze_gpx_trek(
+    file: UploadFile = File(...),
+    username: Optional[str] = Form(None),
+):
+    """
+    Analyze an uploaded .gpx file (Strava, Garmin, AllTrails, etc.) and return
+    distance, smoothed elevation gain, moving/elapsed duration, difficulty,
+    Trail Score preview, route geometry, and objective/personalized risk.
+    """
+    filename = (file.filename or "").lower()
+    if filename and not filename.endswith(".gpx"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .gpx file.")
+
+    raw_bytes = await file.read()
+    try:
+        analysis = await parse_and_analyze_gpx(raw_bytes)
+    except GPXValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    matched = _match_curated_trek(analysis["name"], analysis["summit_coord"], analysis["start_coord"])
+    suggested_name = analysis["name"]
+    suggested_location = ""
+    suggested_state = "Global"
+
+    if matched:
+        suggested_name = matched["name"]
+        suggested_location = matched.get("location") or ""
+        suggested_state = matched.get("state") or "Maharashtra"
+    else:
+        rev_name, rev_loc, rev_state = await _reverse_geocode_summit(
+            analysis["summit_coord"]["lat"], analysis["summit_coord"]["lon"]
+        )
+        if not suggested_name:
+            suggested_name = rev_name or "Custom GPX Trek"
+        suggested_location = rev_loc or rev_state
+        suggested_state = rev_state or "Global"
+
+    risk_trek = {
+        "name": suggested_name,
+        "elevation_m": analysis["max_elevation_m"] or 800,
+        "distance_km": analysis["distance_km"] or 5.0,
+        "difficulty": analysis["difficulty"],
+        "location": suggested_location or suggested_state,
+    }
+    general_risk = compute_general_trail_risk(risk_trek)
+
+    already_logged = False
+    personalized_risk = None
+    if username:
+        user_res = supabase.table("users") \
+            .select("id, username, city, trail_score") \
+            .ilike("username", username) \
+            .execute()
+        if user_res.data:
+            user = user_res.data[0]
+            already_logged = _has_duplicate_gpx_hash(user["id"], analysis["gpx_hash"])
+            history = get_combined_user_trek_history(user["id"])
+            personalized_risk = compute_personalized_trail_risk(risk_trek, user, history)
+
+    return {
+        "analysis": analysis,
+        "matched_trek": matched,
+        "suggested_name": suggested_name,
+        "suggested_location": suggested_location,
+        "suggested_state": suggested_state,
+        "already_logged": already_logged,
+        "general_risk": general_risk,
+        "personalized_risk": personalized_risk,
+    }
+
+
 @app.post("/treks/log")
 def log_trek(body: LogTrekRequest):
     user_result = supabase.table("users") \
-        .select("id") \
+        .select("id, trail_score") \
         .ilike("username", body.username) \
         .execute()
 
@@ -384,47 +727,145 @@ def log_trek(body: LogTrekRequest):
         raise HTTPException(status_code=404, detail="User not found")
 
     user_id = user_result.data[0]["id"]
+    current_score = int(user_result.data[0].get("trail_score") or 0)
+
+    log_source = "gpx" if body.log_source == "gpx" else "manual"
+    clean_trek_name = sanitize_text(body.trek_name, 160)
+    if not clean_trek_name:
+        raise HTTPException(status_code=422, detail="Trek name cannot be empty.")
+
+    if body.gpx_hash and _has_duplicate_gpx_hash(user_id, body.gpx_hash):
+        raise HTTPException(
+            status_code=409,
+            detail="This GPX track has already been logged to your profile.",
+        )
 
     trek_result = supabase.table("treks") \
-        .select("id, difficulty, distance_km") \
-        .eq("name", body.trek_name) \
+        .select("id, name, difficulty, distance_km, elevation_m, location, state") \
+        .ilike("name", clean_trek_name) \
         .execute()
 
-    if not trek_result.data:
-        raise HTTPException(status_code=404, detail="Trek not found")
+    preview_json = json.dumps(body.track_preview[:100]) if body.track_preview else None
 
-    trek_id    = trek_result.data[0]["id"]
-    distance   = trek_result.data[0]["distance_km"]
-    difficulty = trek_result.data[0]["difficulty"]
+    if trek_result.data:
+        curated = trek_result.data[0]
+        trek_id = curated["id"]
+        eff_distance = float(body.distance_km if body.distance_km is not None else (curated.get("distance_km") or 5.0))
+        eff_elevation = int(body.elevation_m if body.elevation_m is not None else (curated.get("elevation_m") or 800))
+        eff_gain = int(body.elevation_gain_m or 0)
 
-    supabase.table("user_treks").insert({
-        "user_id":       user_id,
-        "trek_id":       trek_id,
-        "date":          str(body.date),
-        "duration_mins": body.duration_mins,
-        "review":        body.review,
-        "lat":           body.lat,
-        "lon":           body.lon,
-    }).execute()
+        scoring = classify_trek_difficulty_and_points(
+            distance_km=eff_distance,
+            max_elevation_m=eff_elevation,
+            elevation_gain_m=eff_gain,
+            explicit_difficulty=None if log_source == "gpx" else curated.get("difficulty"),
+        )
 
-    points = {"Hard": 30, "Medium": 20, "Easy": 10}.get(difficulty, 10)
+        supabase.table("user_treks").insert({
+            "user_id":       user_id,
+            "trek_id":       trek_id,
+            "date":          str(body.date),
+            "duration_mins": body.duration_mins,
+            "review":        sanitize_text(body.review, 1000),
+            "lat":           body.lat,
+            "lon":           body.lon,
+        }).execute()
 
-    current = supabase.table("users") \
-        .select("trail_score") \
-        .eq("id", user_id) \
-        .execute()
+        if log_source == "gpx" or body.gpx_hash or preview_json:
+            conn = sqlite3.connect(EXPENSES_DB_PATH)
+            c = conn.cursor()
+            c.execute(
+                """
+                INSERT INTO trek_log_telemetry
+                (id, user_id, trek_id, date, elevation_m, elevation_gain_m, moving_mins, distance_km, log_source, gpx_hash, track_preview, points_earned)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    str(user_id),
+                    str(trek_id),
+                    str(body.date),
+                    eff_elevation,
+                    eff_gain,
+                    body.moving_mins or body.duration_mins,
+                    round(eff_distance, 2),
+                    log_source,
+                    body.gpx_hash,
+                    preview_json,
+                    scoring["points_earned"],
+                ),
+            )
+            conn.commit()
+            conn.close()
 
-    new_score = current.data[0]["trail_score"] + points
+        is_private_trail = False
+    else:
+        # Custom / global trail kept strictly private to this user's profile
+        eff_distance = float(body.distance_km if body.distance_km is not None else 5.0)
+        eff_elevation = int(body.elevation_m if body.elevation_m is not None else 900)
+        eff_gain = int(body.elevation_gain_m or 0)
+
+        scoring = classify_trek_difficulty_and_points(
+            distance_km=eff_distance,
+            max_elevation_m=eff_elevation,
+            elevation_gain_m=eff_gain,
+            explicit_difficulty=body.difficulty,
+        )
+
+        conn = sqlite3.connect(EXPENSES_DB_PATH)
+        c = conn.cursor()
+        c.execute(
+            """
+            INSERT INTO private_trek_logs
+            (id, user_id, trek_name, location, state, date, duration_mins, moving_mins, distance_km, elevation_m, elevation_gain_m, difficulty, review, lat, lon, log_source, gpx_hash, track_preview, points_earned)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                str(user_id),
+                clean_trek_name,
+                sanitize_text(body.location or body.state or "Private Trail", 160),
+                sanitize_text(body.state or "Global", 80) or "Global",
+                str(body.date),
+                body.duration_mins,
+                body.moving_mins or body.duration_mins,
+                round(eff_distance, 2),
+                eff_elevation,
+                eff_gain,
+                scoring["difficulty"],
+                sanitize_text(body.review, 1000),
+                body.lat,
+                body.lon,
+                log_source,
+                body.gpx_hash,
+                preview_json,
+                scoring["points_earned"],
+            ),
+        )
+        conn.commit()
+        conn.close()
+        is_private_trail = True
+
+    points = scoring["points_earned"]
+    new_score = current_score + points
 
     supabase.table("users") \
         .update({"trail_score": new_score}) \
         .eq("id", user_id) \
         .execute()
 
+    # Invalidate cached personalized risk assessments for this user
+    for k in [key for key in list(_search_cache.keys()) if f":{body.username.lower()}" in key.lower() or key.startswith("treks_all_with_risk:")]:
+        _search_cache.pop(k, None)
+
     return {
         "message": "Trek logged successfully!",
         "points_earned": points,
+        "points_breakdown": scoring["points_breakdown"],
+        "difficulty": scoring["difficulty"],
         "new_trail_score": new_score,
+        "is_private_trail": is_private_trail,
+        "log_source": log_source,
     }
 
 
@@ -1050,52 +1491,7 @@ def get_user_groups(username: str):
 # ============================================================
 # GROUP TREK EXPENSE & PERMIT SPLITTER
 # ============================================================
-
-import sqlite3
-import uuid
-import json
-
-EXPENSES_DB_PATH = os.path.join(os.path.dirname(__file__), "expenses.db")
-
-def init_expenses_db():
-    conn = sqlite3.connect(EXPENSES_DB_PATH)
-    c = conn.cursor()
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS group_expenses (
-        id TEXT PRIMARY KEY,
-        group_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        category TEXT NOT NULL DEFAULT 'other',
-        amount REAL NOT NULL,
-        paid_by TEXT NOT NULL,
-        split_members TEXT NOT NULL DEFAULT 'all',
-        notes TEXT DEFAULT '',
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS group_upi (
-        group_id TEXT PRIMARY KEY,
-        upi_id TEXT NOT NULL,
-        upi_name TEXT NOT NULL,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS expense_settlements (
-        id TEXT PRIMARY KEY,
-        group_id TEXT NOT NULL,
-        from_user TEXT NOT NULL,
-        to_user TEXT NOT NULL,
-        amount REAL NOT NULL,
-        status TEXT NOT NULL DEFAULT 'confirmed',
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    conn.commit()
-    conn.close()
-
-init_expenses_db()
+# Uses EXPENSES_DB_PATH and init_expenses_db() defined above.
 
 class CreateExpenseRequest(BaseModel):
     title: str
@@ -1712,15 +2108,25 @@ def compute_general_trail_risk(trek: dict, weather: dict = None) -> dict:
     hazards = []
     gear = []
     
-    # 1. Elevation Hazards
-    if elevation >= 2500:
-        score += 30
-        factors.append({"label": f"High Himalayan altitude ({int(elevation)}m) — Acute Mountain Sickness (AMS) & oxygen drop", "severity": "high"})
-        hazards.append("Acute Mountain Sickness (AMS) risk above 2,500m")
+    # 1. Elevation Hazards (tiered up to extreme alpine / 5000m+ expeditions)
+    if elevation >= 5000:
+        score += 42
+        factors.append({"label": f"Extreme high-altitude mountaineering ({int(elevation)}m) — severe hypoxia (~50% O₂), HAPE/HACE & extreme cold risk", "severity": "high"})
+        hazards.append("Severe Acute Mountain Sickness (AMS), HAPE/HACE, and hypoxia above 5,000m")
+        gear.extend(["Diamox / Altitude medication", "Sub-zero thermal expedition shell (-15°C rated)", "Pulse oximeter", "Trekking poles"])
+    elif elevation >= 3500:
+        score += 34
+        factors.append({"label": f"High alpine altitude ({int(elevation)}m) — significant Acute Mountain Sickness (AMS) & oxygen drop", "severity": "high"})
+        hazards.append("Acute Mountain Sickness (AMS) risk above 3,500m & sub-zero night temps")
         gear.extend(["Diamox / Altitude medication", "Thermal windcheater (-5°C rated)", "Pulse oximeter"])
+    elif elevation >= 2500:
+        score += 26
+        factors.append({"label": f"High mountain altitude ({int(elevation)}m) — potential AMS & rapid weather shifts", "severity": "high"})
+        hazards.append("Moderate Acute Mountain Sickness (AMS) risk above 2,500m")
+        gear.extend(["Insulated jacket", "Thermal windcheater", "Pulse oximeter"])
     elif elevation >= 1500:
         score += 18
-        factors.append({"label": f"Elevated Sahyadri summit ({int(elevation)}m) — cold ridge winds & sudden cloud envelopment", "severity": "medium"})
+        factors.append({"label": f"Elevated mountain summit ({int(elevation)}m) — cold ridge winds & sudden cloud envelopment", "severity": "medium"})
         hazards.append("High ridge wind exposure & sudden mist")
         gear.extend(["Lightweight windcheater", "Electrolyte hydration packs"])
     elif elevation >= 1100:
@@ -1732,9 +2138,14 @@ def compute_general_trail_risk(trek: dict, weather: dict = None) -> dict:
         score += 4
         factors.append({"label": f"Low altitude trail ({int(elevation)}m) — accessible rolling topography", "severity": "low"})
         hazards.append("Mild cardiovascular load")
-    
+
     # 2. Distance Hazards
-    if distance >= 18:
+    if distance >= 30:
+        score += 28
+        factors.append({"label": f"Multi-day expedition distance ({distance:.1f}km) — prolonged physical attrition & complex evacuation", "severity": "high"})
+        hazards.append("Multi-day cumulative fatigue, dehydration & remote rescue evacuation")
+        gear.extend(["Multi-day expedition pack", "Rechargeable headlamp (200+ lumens)", "3L Hydration reservoir", "Emergency thermal bivvy"])
+    elif distance >= 18:
         score += 25
         factors.append({"label": f"Endurance ultra trail ({distance:.1f}km) — high dehydration risk & delayed rescue turnaround", "severity": "high"})
         hazards.append("Extreme physical depletion & potential nightfall traversal")
@@ -1850,24 +2261,43 @@ def compute_personalized_trail_risk(trek: dict, user: dict, trek_history: list =
     
     # ── CASE 1: Brand New User / Zero Profile Data ──
     if completed_count == 0 and trail_score == 0:
-        if target_difficulty == "Easy" and target_elevation <= 1100:
-            score = 25
-            readiness = 90
-            verdict = "Ideal Starter Trek for You"
-            color = "emerald"
-            advice = f"As a first-time trekker on TrailVerse, {trek.get('name')} is an excellent entry point. Gentle gradient, scenic views, and well-marked paths make it safe and rewarding."
-        elif target_difficulty in ["Medium", "Moderate"] and target_elevation <= 1400:
-            score = 55
-            readiness = 65
-            verdict = "Moderate First Challenge"
-            color = "amber"
-            advice = f"You haven't logged any previous treks yet. {trek.get('name')} ({int(target_elevation)}m) requires solid cardiovascular fitness. We recommend doing light jogging for 3 days prior."
-        else:
-            score = 80
-            readiness = 40
+        if target_elevation >= 4500:
+            score = 96
+            readiness = 8
+            verdict = "Unprepared — Extreme Altitude Hazard"
+            color = "red"
+            advice = (
+                f"{trek.get('name')} rises to {int(target_elevation)}m (extreme high-altitude zone with ~50% less oxygen). "
+                "With zero logged treks on your profile, attempting this summit directly poses severe AMS/HAPE/HACE risk. "
+                "Build up progressively through Easy (<1,100m), Hard (<2,500m), and high-altitude acclimation treks (3,500m+) first."
+            )
+        elif target_elevation >= 2500:
+            score = 86
+            readiness = 20
+            verdict = "Not Recommended Without Prior Summits"
+            color = "red"
+            advice = (
+                f"{trek.get('name')} reaches {int(target_elevation)}m alpine altitude where Acute Mountain Sickness (AMS) and steep terrain demand prior conditioning. "
+                "Log several beginner and moderate summits before attempting high-altitude trails."
+            )
+        elif target_difficulty in ["Hard", "Extreme"] or target_elevation > 1400:
+            score = 72
+            readiness = 35
             verdict = "High Risk for New Trekkers"
             color = "red"
-            advice = f"{trek.get('name')} is a {target_difficulty} trail with {int(target_elevation)}m elevation. We strongly recommend conquering 1-2 Easy trails (like Lohagad or Sinhagad) before attempting this summit."
+            advice = f"{trek.get('name')} is a {target_difficulty} trail at {int(target_elevation)}m elevation. We strongly recommend completing 1-2 Easy starter trails before attempting this summit."
+        elif target_difficulty in ["Medium", "Moderate"] and target_elevation <= 1400:
+            score = 55
+            readiness = 60
+            verdict = "Moderate First Challenge"
+            color = "amber"
+            advice = f"You haven't logged any previous treks yet. {trek.get('name')} ({int(target_elevation)}m) requires solid cardiovascular fitness. Build stamina with brisk incline walks beforehand."
+        else:
+            score = 20
+            readiness = 88
+            verdict = "Ideal Starter Trek for You"
+            color = "emerald"
+            advice = f"As a first-time trekker on TrailVerse, {trek.get('name')} is an excellent entry point. Gentle gradient, scenic views, and approachable elevation make it safe and rewarding."
             
         return {
             "personal_difficulty_score": score,
@@ -1903,29 +2333,41 @@ def compute_personalized_trail_risk(trek: dict, user: dict, trek_history: list =
     elif trail_score >= 100:
         readiness += 5
         
-    # Elevation delta deduction
-    if elevation_delta > 600:
+    # Elevation delta deduction (scaled up to extreme alpine leaps)
+    if elevation_delta > 3000:
+        readiness -= 45
+    elif elevation_delta > 1500:
+        readiness -= 35
+    elif elevation_delta > 600:
         readiness -= 25
     elif elevation_delta > 300:
         readiness -= 15
     elif elevation_delta == 0:
         readiness += 10
+
+    # Extra oxygen-acclimatization penalty for 4500m+ peaks without prior 3000m+ altitude experience
+    if target_elevation >= 4500 and max_past_elevation < 3000:
+        readiness -= 20
         
     # Distance delta deduction
-    if distance_delta > 6:
+    if distance_delta > 20:
+        readiness -= 25
+    elif distance_delta > 10:
         readiness -= 20
-    elif distance_delta > 3:
-        readiness -= 10
+    elif distance_delta > 5:
+        readiness -= 12
+    elif distance_delta > 2:
+        readiness -= 6
     elif distance_delta == 0:
         readiness += 5
         
     # Difficulty tier leap
-    if target_difficulty == "Hard" and not ("Hard" in past_difficulties or "Medium" in past_difficulties):
+    if target_difficulty in ["Hard", "Extreme"] and not ("Hard" in past_difficulties or "Medium" in past_difficulties):
         readiness -= 25
-    elif has_conquered_difficulty:
+    elif has_conquered_difficulty and elevation_delta <= 1500:
         readiness += 10
         
-    readiness = int(min(max(readiness, 15), 98))
+    readiness = int(min(max(readiness, 8), 98))
     score = 100 - readiness
     
     if readiness >= 85:
@@ -2065,11 +2507,10 @@ def get_trek_risk_assessment(trek_id: str, username: str | None = None):
     
     personalized_risk = None
     if username:
-        user_res = supabase.table("users").select("*").ilike("username", username).execute()
+        user_res = supabase.table("users").select("id, username, city, trail_score").ilike("username", username).execute()
         if user_res.data:
             user = user_res.data[0]
-            treks_res = supabase.table("user_treks").select("*, treks(name, difficulty, distance_km, elevation_m)").eq("user_id", user["id"]).execute()
-            personalized_risk = compute_personalized_trail_risk(trek, user, treks_res.data or [])
+            personalized_risk = compute_personalized_trail_risk(trek, user, get_combined_user_trek_history(user["id"]))
             
     return {
         "trek": trek,
@@ -2095,11 +2536,10 @@ def get_all_treks_with_risk(username: str | None = None):
     user = None
     user_history = []
     if username:
-        user_res = supabase.table("users").select("*").ilike("username", username).execute()
+        user_res = supabase.table("users").select("id, username, city, trail_score").ilike("username", username).execute()
         if user_res.data:
             user = user_res.data[0]
-            history_res = supabase.table("user_treks").select("*, treks(name, difficulty, distance_km, elevation_m)").eq("user_id", user["id"]).execute()
-            user_history = history_res.data or []
+            user_history = get_combined_user_trek_history(user["id"])
             
     enriched = []
     for t in treks:
@@ -2122,15 +2562,15 @@ def get_next_trek_recommendation_endpoint(username: str):
     Recommends the user's next trek step based on their profile and completed history.
     If no history exists, suggests a verified easy starter trek with first-time checklist.
     """
-    user_res = supabase.table("users").select("*").ilike("username", username).execute()
+    user_res = supabase.table("users").select("id, username, city, trail_score").ilike("username", username).execute()
     if not user_res.data:
         raise HTTPException(status_code=404, detail="User not found")
         
     user = user_res.data[0]
-    history_res = supabase.table("user_treks").select("*, treks(name, difficulty, distance_km, elevation_m)").eq("user_id", user["id"]).execute()
+    history_data = get_combined_user_trek_history(user["id"])
     all_treks_res = supabase.table("treks").select("*").execute()
     
-    rec = compute_next_trek_recommendation(user, history_res.data or [], all_treks_res.data or [])
+    rec = compute_next_trek_recommendation(user, history_data, all_treks_res.data or [])
     return rec
 
 
@@ -2335,30 +2775,35 @@ async def search_wikidata(
     search_url = "https://www.wikidata.org/w/api.php"
     headers = {"User-Agent": get_wikimedia_user_agent()}
 
-    # Valid type QIDs — trek-relevant landforms across the world (peaks, trails, passes, forts, etc.)
+    # Valid type QIDs — trek-relevant landforms across the world (peaks, massifs, volcanoes, trails, passes, forts, etc.)
     valid_types = {
-        "Q8502",    # mountain/peak/hill
-        "Q22338",   # mountain peak
-        "Q2491206", # hiking trail
-        "Q2238215", # mountain range
-        "Q308669",  # summit
-        "Q194552",  # volcano
-        "Q8072",    # volcano
-        "Q169358",  # stratovolcano
-        "Q1785071", # fort (military construction)
-        "Q23413",   # fort (generic)
-        "Q2977485", # hill fort
-        "Q57831",   # fortress
-        "Q3969557", # mountain pass
-        "Q133056",  # mountain pass (primary Wikidata entity)
-        "Q1572689", # ridge
-        "Q3530445", # hill
-        "Q39594",   # valley (e.g. Valley of Flowers)
-        "Q46169",   # national park
+        "Q8502",     # mountain/peak/hill
+        "Q22338",    # mountain peak
+        "Q1061151",  # massif (e.g. Mount Kilimanjaro)
+        "Q2491206",  # hiking trail
+        "Q2238215",  # mountain range
+        "Q308669",   # summit
+        "Q194552",   # volcano
+        "Q8072",     # volcano
+        "Q169358",   # stratovolcano
+        "Q1325302",  # dormant volcano
+        "Q1330974",  # volcanic cone / mountain
+        "Q1785071",  # fort (military construction)
+        "Q23413",    # fort (generic)
+        "Q2977485",  # hill fort
+        "Q57831",    # fortress
+        "Q3969557",  # mountain pass
+        "Q133056",   # mountain pass (primary Wikidata entity)
+        "Q1572689",  # ridge
+        "Q3530445",  # hill
+        "Q54050",    # hill
+        "Q39594",    # valley (e.g. Valley of Flowers)
+        "Q39816",    # valley
+        "Q46169",    # national park
         "Q158454",   # biosphere reserve
-        "Q34038",   # waterfall
-        "Q23397",   # lake
-        "Q211302",  # glacial lake
+        "Q34038",    # waterfall
+        "Q23397",    # lake
+        "Q211302",   # glacial lake
     }
 
     variants = get_query_variants(q)
@@ -2445,14 +2890,25 @@ async def search_wikidata(
                 if lat is None or lon is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
                     continue
 
-                # Get elevation (P2044)
+                # Get elevation (P2044) — prefer metre claims and convert feet if needed
                 elevation = None
                 elev_claims = claims.get("P2044", [])
-                for elev_claim in elev_claims:
+                sorted_elev = sorted(
+                    elev_claims,
+                    key=lambda c: 0 if c.get("rank") == "preferred" else 1,
+                )
+                for elev_claim in sorted_elev:
                     mainsnak = elev_claim.get("mainsnak", {})
                     if mainsnak.get("snaktype") == "value":
                         val = mainsnak.get("datavalue", {}).get("value", {})
-                        elevation = int(float(val.get("amount", 0)))
+                        try:
+                            raw_amt = float(val.get("amount", 0))
+                        except (TypeError, ValueError):
+                            continue
+                        unit = str(val.get("unit", ""))
+                        if unit.endswith("/Q3710"):  # foot -> metre
+                            raw_amt *= 0.3048
+                        elevation = int(round(raw_amt))
                         break
 
                 description = entity.get("descriptions", {}).get("en", {}).get("value", "")
@@ -2652,6 +3108,8 @@ async def search_owm(
             "elevation_m": None,
             "description": description,
             "source": "owm",
+            "state": place.get("state") or place.get("country"),
+            "country": place.get("country"),
             "in_india": in_india,
         })
         if len(results) >= limit:
@@ -2773,6 +3231,9 @@ async def search_nominatim(
 
                 description = place.get("display_name", "") or f"OSM {place.get('type', 'place')}"
                 in_india = (INDIA_LAT_MIN <= lat <= INDIA_LAT_MAX and INDIA_LON_MIN <= lon <= INDIA_LON_MAX)
+                address = place.get("address") or {}
+                addr_state = address.get("state") or address.get("region") or address.get("state_district") or address.get("county")
+                addr_country = address.get("country")
 
                 results.append({
                     "id": f"nominatim_{place.get('osm_type', 'node')}_{place.get('osm_id')}",
@@ -2784,6 +3245,8 @@ async def search_nominatim(
                     "source": "nominatim",
                     "class": place_class,
                     "osm_type": place.get("osm_type", "node"),
+                    "state": addr_state or addr_country,
+                    "country": addr_country,
                     "in_india": in_india,
                 })
                 if len(results) >= limit:
@@ -2820,11 +3283,10 @@ async def search_external(
     user_history = []
     if username:
         try:
-            user_res = supabase.table("users").select("*").ilike("username", username).execute()
+            user_res = supabase.table("users").select("id, username, city, trail_score").ilike("username", username).execute()
             if user_res.data:
                 user = user_res.data[0]
-                history_res = supabase.table("user_treks").select("*, treks(name, difficulty, distance_km, elevation_m)").eq("user_id", user["id"]).execute()
-                user_history = history_res.data or []
+                user_history = get_combined_user_trek_history(user["id"])
         except Exception:
             pass
 
@@ -2886,9 +3348,67 @@ async def search_external(
             has_errors = True
         all_results.extend(results)
 
-    seen = set()
+    # Merge & deduplicate by normalized peak name (e.g., "Mount Kilimanjaro" and "Kilimanjaro")
+    def _norm_peak_key(name_val: str) -> str:
+        n = name_val.strip().lower()
+        for prefix in ("mount ", "mt. ", "mt "):
+            if n.startswith(prefix):
+                n = n[len(prefix):].strip()
+                break
+        return n
+
+    merged_by_key: dict[str, dict] = {}
+    ordered_keys: list[str] = []
+    for r in all_results:
+        key = _norm_peak_key(r["name"])
+        if key not in merged_by_key:
+            merged_by_key[key] = dict(r)
+            ordered_keys.append(key)
+        else:
+            cur = merged_by_key[key]
+            # Prefer record with explicit elevation, or inherit rich region/description metadata
+            cur_elev = cur.get("elevation_m")
+            new_elev = r.get("elevation_m")
+            if cur_elev is None and new_elev is not None:
+                cur["elevation_m"] = new_elev
+                cur["lat"] = r.get("lat", cur.get("lat"))
+                cur["lon"] = r.get("lon", cur.get("lon"))
+            if not cur.get("state") and r.get("state"):
+                cur["state"] = r["state"]
+            if not cur.get("country") and r.get("country"):
+                cur["country"] = r["country"]
+            if (not cur.get("description") or len(str(cur.get("description"))) < 12) and r.get("description"):
+                cur["description"] = r["description"]
+
+    deduped_items = [merged_by_key[k] for k in ordered_keys]
+
+    # Batch-fetch real terrain elevation from free Open-Meteo Elevation API for any items missing elevation_m
+    missing_elev_indices = [
+        idx for idx, it in enumerate(deduped_items)
+        if (it.get("elevation_m") is None or not isinstance(it.get("elevation_m"), (int, float)))
+        and isinstance(it.get("lat"), (int, float))
+        and isinstance(it.get("lon"), (int, float))
+    ]
+    if missing_elev_indices:
+        try:
+            lats = ",".join(str(deduped_items[i]["lat"]) for i in missing_elev_indices[:50])
+            lons = ",".join(str(deduped_items[i]["lon"]) for i in missing_elev_indices[:50])
+            async with httpx.AsyncClient(timeout=4.0) as elev_client:
+                elev_resp = await elev_client.get(
+                    "https://api.open-meteo.com/v1/elevation",
+                    params={"latitude": lats, "longitude": lons},
+                )
+            if elev_resp.status_code == 200:
+                elev_list = elev_resp.json().get("elevation", [])
+                for pos, item_idx in enumerate(missing_elev_indices[:len(elev_list)]):
+                    val = elev_list[pos]
+                    if isinstance(val, (int, float)) and val >= 0:
+                        deduped_items[item_idx]["elevation_m"] = int(round(val))
+        except Exception:
+            pass
+
     unique_results = []
-    
+
     # State keyword detection helper for external results
     indian_states = [
         "Maharashtra", "Himachal Pradesh", "Uttarakhand", "Jammu and Kashmir", "Ladakh",
@@ -2896,15 +3416,8 @@ async def search_external(
         "Meghalaya", "West Bengal", "Rajasthan", "Madhya Pradesh"
     ]
 
-    for r in all_results:
-        key = r["name"].strip().lower()
-        if key in seen:
-            continue
-        seen.add(key)
-
-        item = dict(r)
-
-        # Infer or normalize elevation
+    for item in deduped_items:
+        # Infer or normalize elevation only if still unavailable after DEM lookup
         elev = item.get("elevation_m")
         if elev is None or not isinstance(elev, (int, float)):
             name_lower = item["name"].lower()
@@ -2920,15 +3433,17 @@ async def search_external(
                 elev = 1200
             item["elevation_m"] = elev
 
-        # Infer distance
+        # Infer distance realistically based on altitude
         dist = item.get("distance_km")
         if dist is None or not isinstance(dist, (int, float)):
-            if elev >= 3500:
-                dist = 16.0
+            if elev >= 5000:
+                dist = 48.0
+            elif elev >= 3500:
+                dist = 22.0
             elif elev >= 2000:
-                dist = 11.0
-            elif elev >= 1000:
-                dist = 7.5
+                dist = 12.0
+            elif elev >= 1200:
+                dist = 8.0
             else:
                 dist = 5.0
             item["distance_km"] = dist
@@ -2936,7 +3451,7 @@ async def search_external(
         # Infer difficulty
         diff = item.get("difficulty")
         if not diff or diff not in ["Easy", "Medium", "Moderate", "Hard"]:
-            if elev >= 3500 or dist >= 15:
+            if elev >= 3000 or dist >= 15:
                 diff = "Hard"
             elif elev >= 1200 or dist >= 8:
                 diff = "Medium"
@@ -2944,18 +3459,28 @@ async def search_external(
                 diff = "Easy"
             item["difficulty"] = diff
 
-        # Infer State if not set
+        # Infer State / Region / Country if not set (never blindly default to "India")
         if not item.get("state"):
-            desc = str(item.get("description") or "")
-            detected_state = "India"
+            desc = str(item.get("description") or "").strip()
+            detected_region = None
             for st in indian_states:
                 if st.lower() in desc.lower():
-                    detected_state = st
+                    detected_region = st
                     break
-            item["state"] = detected_state
+            if not detected_region and item.get("country"):
+                detected_region = str(item["country"]).strip()
+            if not detected_region and item.get("source") == "nominatim" and "," in desc:
+                parts = [p.strip() for p in desc.split(",") if p.strip()]
+                if parts:
+                    detected_region = parts[-1]
+            if not detected_region or detected_region.lower() == "india":
+                detected_region = "Global"
+            item["state"] = detected_region
+        elif str(item.get("state")).strip().lower() == "india":
+            item["state"] = "Global"
 
         if not item.get("location"):
-            item["location"] = item.get("description") or f"{item['state']}, India"
+            item["location"] = item.get("description") or item["state"] or "Global Trail"
 
         # Compute general and personalized trail risk
         item["general_risk"] = compute_general_trail_risk(item)

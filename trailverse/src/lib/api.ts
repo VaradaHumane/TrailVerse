@@ -621,3 +621,108 @@ export async function getTrekWeather(lat: number, lon: number): Promise<TrekWeat
     return res.json()
   })
 }
+
+// ── GPX Analysis & Trek Logging ─────────────────────────────
+export type PointsBreakdown = {
+  base: number
+  altitude_bonus: number
+  distance_bonus: number
+  gain_bonus: number
+}
+
+export type GpxAnalysisResult = {
+  name: string
+  date: string
+  has_timestamps: boolean
+  elevation_source: string
+  point_count: number
+  segment_count: number
+  distance_km: number
+  moving_mins: number
+  elapsed_mins: number
+  min_elevation_m: number
+  max_elevation_m: number
+  elevation_gain_m: number
+  elevation_loss_m: number
+  gradient_m_per_km: number
+  difficulty: "Easy" | "Medium" | "Hard"
+  points_earned: number
+  points_breakdown: PointsBreakdown
+  start_coord: { lat: number; lon: number }
+  end_coord: { lat: number; lon: number }
+  summit_coord: { lat: number; lon: number }
+  track_preview: [number, number][]
+  gpx_hash: string
+}
+
+export type GpxAnalyzeResponse = {
+  analysis: GpxAnalysisResult
+  matched_trek: Trek | null
+  suggested_name: string
+  suggested_location: string
+  suggested_state: string
+  already_logged: boolean
+  general_risk: GeneralRiskData
+  personalized_risk: PersonalizedRiskData | null
+}
+
+export type LogTrekPayload = {
+  username: string
+  trek_name: string
+  date: string
+  duration_mins: number
+  review?: string
+  lat?: number | null
+  lon?: number | null
+  distance_km?: number | null
+  elevation_m?: number | null
+  elevation_gain_m?: number | null
+  moving_mins?: number | null
+  difficulty?: string | null
+  location?: string | null
+  state?: string | null
+  log_source?: "manual" | "gpx"
+  gpx_hash?: string | null
+  track_preview?: [number, number][] | null
+}
+
+export type LogTrekResponse = {
+  message: string
+  points_earned: number
+  points_breakdown: PointsBreakdown
+  difficulty: string
+  new_trail_score: number
+  is_private_trail: boolean
+  log_source: "manual" | "gpx"
+}
+
+export async function analyzeGpxFile(file: File, username?: string): Promise<GpxAnalyzeResponse> {
+  const formData = new FormData()
+  formData.append("file", file)
+  if (username) {
+    formData.append("username", username)
+  }
+  const res = await fetch(`${API_BASE}/treks/gpx/analyze`, {
+    method: "POST",
+    body: formData,
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || "Failed to analyze GPX file")
+  }
+  return res.json()
+}
+
+export async function logTrek(payload: LogTrekPayload): Promise<LogTrekResponse> {
+  const res = await fetch(`${API_BASE}/treks/log`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || "Failed to log trek")
+  }
+  invalidateApiCache()
+  return res.json()
+}

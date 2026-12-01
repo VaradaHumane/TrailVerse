@@ -58,17 +58,17 @@ const subscribe = (callback: () => void) => {
 const getSnapshot = () => localStorage.getItem("username") || ""
 const getServerSnapshot = () => ""
 
-// Popular Indian trek tags for 1-click global discovery
+// Popular global & alpine trek tags for 1-click discovery
 const TRENDING_GLOBAL_CHIPS = [
+  "Kilimanjaro",
+  "Everest Base Camp",
   "Kedarkantha",
+  "Hampta Pass",
+  "Mont Blanc",
+  "Annapurna",
   "Triund",
   "Valley of Flowers",
-  "Hampta Pass",
-  "Kudremukh",
-  "Rohtang Pass",
-  "Har Ki Dun",
   "Sandhan Valley",
-  "Kalsubai",
 ]
 
 interface TrekExplorerProps {
@@ -79,7 +79,7 @@ interface TrekExplorerProps {
 export default function TrekExplorer({ initialScope = "maharashtra", initialQuery = "" }: TrekExplorerProps) {
   const username = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
 
-  // Scope: "maharashtra" (curated Sahyadris) vs "global" (all of India)
+  // Scope: "maharashtra" (curated Sahyadris) vs "global" (worldwide trails)
   const [scope, setScope] = useState<"maharashtra" | "global">(initialScope)
 
   // Treks State (Maharashtra)
@@ -201,16 +201,17 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
       // Convert external results to TrekWithRisk format with full parity
       const formatted: TrekWithRisk[] = (res.results || []).map((r: ExternalTrekResult, idx: number) => {
         const fallbackId = r.id || `external-${idx}-${encodeURIComponent(r.name)}`
+        const normalizedState = !r.state || r.state.trim().toLowerCase() === "india" ? "Global" : r.state
         return {
           id: fallbackId,
           name: r.name,
           difficulty: (r.difficulty as "Easy" | "Medium" | "Moderate" | "Hard") || "Medium",
           distance_km: r.distance_km || 10,
-          location: r.location || r.description || "India",
+          location: r.location || r.description || "Global Trail",
           elevation_m: r.elevation_m || 1500,
           lat: r.lat ?? null,
           lon: r.lon ?? null,
-          state: r.state || "India",
+          state: normalizedState,
           general_risk: r.general_risk || {
             score: 45,
             label: "Moderate Risk",
@@ -325,7 +326,9 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
             Explore <span className="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-teal-300">Trails & Hazards</span>
           </h1>
           <p className="text-white/60 text-sm sm:text-base mt-2 max-w-2xl leading-relaxed">
-            Pan across India&apos;s mountain ranges, view real-time topography, evaluate objective trail risks, and inspect personalized readiness matched to your trekking profile.
+            {scope === "global"
+              ? "Search mountain ranges, peaks, and trails worldwide, view real-time topography, evaluate objective trail risks, and inspect personalized readiness matched to your trekking profile."
+              : "Pan across Maharashtra's Sahyadri mountain ranges, view real-time topography, evaluate objective trail risks, and inspect personalized readiness matched to your trekking profile."}
           </p>
         </div>
 
@@ -356,7 +359,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
         </div>
       </div>
 
-      {/* SCOPE SELECTION TABS: MAHARASHTRA vs ALL-INDIA GLOBAL */}
+      {/* SCOPE SELECTION TABS: MAHARASHTRA vs GLOBAL */}
       <div className="bg-zinc-900/90 border border-white/10 p-2 rounded-2xl flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shadow-xl">
         <div className="flex items-center gap-2">
           <button
@@ -380,9 +383,9 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
             }`}
           >
             <span>🌐</span>
-            <span>All-India Global Search</span>
+            <span>Global Search</span>
             <span className="hidden md:inline-block text-[10px] bg-emerald-400/20 text-emerald-300 px-2 py-0.5 rounded-full font-semibold border border-emerald-400/30">
-              Himalayas & Beyond
+              Worldwide Trails
             </span>
           </button>
         </div>
@@ -476,7 +479,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
             </div>
           </div>
         ) : (
-          /* GLOBAL ALL-INDIA SEARCH WITH EXPLICIT SEARCH BUTTON */
+          /* GLOBAL WORLDWIDE SEARCH WITH EXPLICIT SEARCH BUTTON */
           <div className="space-y-4">
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               <div className="relative flex-1">
@@ -490,7 +493,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
                       handleExecuteGlobalSearch()
                     }
                   }}
-                  placeholder="Search any trek, peak, pass or fort across India (e.g. Kedarkantha, Triund, Hampta Pass)..."
+                  placeholder="Search any trek, peak, pass, or trail worldwide (e.g. Kilimanjaro, Kedarkantha, Mont Blanc)..."
                   className="w-full bg-black/60 border border-white/10 rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder:text-white/30 focus:outline-none focus:border-emerald-500 transition-colors"
                 />
                 {globalQuery && (
@@ -512,7 +515,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
                 {searchingGlobal ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Searching India...</span>
+                    <span>Searching...</span>
                   </>
                 ) : (
                   <>
@@ -582,13 +585,13 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
           {searchingGlobal ? (
             <div className="flex items-center gap-2 text-emerald-400">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <span>Querying Wikidata, OpenStreetMap, and national database...</span>
+              <span>Querying Wikidata, OpenStreetMap, and global trail databases...</span>
             </div>
           ) : globalSearchDone ? (
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               <span>
-                Found {filteredTreks.length} summits for &quot;{globalQuery}&quot; across India with full AI hazard ratings
+                Found {filteredTreks.length} trails for &quot;{globalQuery}&quot; worldwide with full AI hazard ratings
               </span>
             </div>
           ) : (
@@ -613,7 +616,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
       ) : searchingGlobal ? (
         <div className="h-96 rounded-3xl bg-white/5 border border-white/10 flex flex-col items-center justify-center gap-4 animate-pulse">
           <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
-          <p className="text-white/40 text-sm">Searching All-India trails & calculating hazard telemetry...</p>
+          <p className="text-white/40 text-sm">Searching global trails & calculating hazard telemetry...</p>
         </div>
       ) : loadError && scope === "maharashtra" ? (
         <div className="p-8 text-center bg-red-500/10 border border-red-500/20 rounded-2xl text-red-400 text-sm">
@@ -625,7 +628,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
           <p className="text-white/80 font-bold text-base">No trails found matching this criteria</p>
           <p className="text-white/40 text-xs max-w-sm">
             {scope === "maharashtra"
-              ? "Try clearing filters or search across all of India using the All-India Global Search tab."
+              ? "Try clearing filters or search worldwide trails using the Global Search tab."
               : "Try searching with an alternate spelling or click on any of the trending chips above."}
           </p>
         </div>
@@ -660,7 +663,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
                       {selectedTrek.difficulty}
                     </span>
                     <span className="text-white/50 text-xs font-semibold">
-                      {selectedTrek.state || "Maharashtra"}
+                      {selectedTrek.state || (scope === "global" ? "Global" : "Maharashtra")}
                     </span>
                   </div>
                   <h2 className="text-2xl sm:text-3xl font-black text-white">{selectedTrek.name}</h2>
@@ -922,7 +925,7 @@ export default function TrekExplorer({ initialScope = "maharashtra", initialQuer
                     >
                       {trek.difficulty}
                     </span>
-                    <span className="text-white/40 text-xs">{trek.state || "Maharashtra"}</span>
+                    <span className="text-white/40 text-xs">{trek.state || (scope === "global" ? "Global" : "Maharashtra")}</span>
                   </div>
 
                   <div>

@@ -400,7 +400,7 @@ export default function InteractiveTrailMap({
                   {activeTrek.difficulty}
                 </span>
                 <span className="text-white/40 text-xs">
-                  {activeTrek.state || "Maharashtra"}
+                  {activeTrek.state || "Global"}
                 </span>
               </div>
               <h3 className="text-white font-bold text-base leading-tight">
